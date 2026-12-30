@@ -3244,6 +3244,11 @@ def weekly_report(days: int = 7) -> dict:
 
     def f(g):
         res = {}
+        try:  # 8-week running progress (volume vs target, pace at the same HR, long run, VO2max)
+            back56 = (today - _td(days=56)).isoformat()
+            res["run_progress"] = _run_progress(g.get_activities_by_date(back56, end, "running") or [], end, get_config())
+        except Exception as e:
+            res["run_progress_error"] = str(e)
         try:
             acts = _act_slim(g.get_activities_by_date(start, end))
             res["activities"] = [{"name": a.get("activityName"),
@@ -3280,6 +3285,95 @@ def weekly_report(days: int = 7) -> dict:
     r = call(lambda g: lambda: f(g))
     out.update(r if isinstance(r, dict) else {"garmin_error": r})
     return out
+
+
+def _run_progress(acts, end_date, cfg_text=""):
+    """Running progress over the last ~8 weeks from Garmin activities (pure, no I/O):
+    weekly km vs the Config target, sessions, long run, pace-at-the-same-HR trend per surface
+    (efficiency = metres/min per bpm; recent 4 weeks vs the 4 before), VO2max drift. `headline` =
+    ready-made Thai lines so the coach reports progress the same way every time."""
+    import re as _re
+    from datetime import date as _dd, timedelta as _tdd
+    end = _dd.fromisoformat(end_date)
+    runs = [a for a in (acts or []) if _tl_type(a) == "run" and (a.get("distance") or 0) > 0]
+    surf = lambda a: "treadmill" if any(x in ((a.get("activityType") or {}).get("typeKey") or "").lower()
+                                         for x in ("treadmill", "indoor")) else "outdoor"
+    day = lambda a: str(a.get("startTimeLocal") or "")[:10]
+    by_day = {}
+    for a in runs:
+        d = day(a)
+        if not d:
+            continue
+        km, mn = by_day.get(d, (0.0, 0.0))
+        by_day[d] = (km + (a.get("distance") or 0) / 1000.0, mn + (a.get("duration") or 0) / 60.0)
+    monday = end - _tdd(days=end.weekday())
+    weeks = []
+    for w in range(6):
+        ws = monday - _tdd(days=7 * w)
+        we = ws + _tdd(days=6)
+        ds = [d for d in by_day if ws.isoformat() <= d <= we.isoformat()]
+        weeks.append({"week": ws.isoformat(), "km": round(sum(by_day[d][0] for d in ds), 1),
+                      "run_days": len(ds),
+                      "longest_min": round(max([by_day[d][1] for d in ds] or [0])),
+                      **({"so_far": True} if w == 0 else {})})
+    tgt = None
+    m = _re.search(r"(\d+)\s*[-–]\s*(\d+)\s*กม\.?\s*/\s*สัปดาห์", cfg_text or "")
+    if m:
+        tgt = (int(m.group(1)), int(m.group(2)))
+    full = weeks[1:5]
+    avg4 = round(sum(w["km"] for w in full) / len(full), 1) if full else None
+    long_days = sorted(d for d, (km, mn) in by_day.items() if mn >= 60 or km >= 8)
+    # pace at the same HR: efficiency of real runs (>=2 km, >=12 min), same surface only
+    eff = {}
+    for a in runs:
+        dist, dur, hr = a.get("distance") or 0, a.get("duration") or 0, a.get("averageHR")
+        if dist < 2000 or dur < 720 or not hr:
+            continue
+        age = (end - _dd.fromisoformat(day(a))).days
+        win = "recent" if age < 28 else ("prior" if age < 56 else None)
+        if win:
+            eff.setdefault(surf(a), {"recent": [], "prior": []})[win].append(((dist / dur) * 60.0 / hr, hr))
+    pace_at_hr = {}
+    for sf, v in eff.items():
+        r, p = v["recent"], v["prior"]
+        item = {"recent_runs": len(r), "prior_runs": len(p)}
+        if len(r) >= 2 and len(p) >= 2:
+            er = sum(x for x, _ in r) / len(r)
+            ep = sum(x for x, _ in p) / len(p)
+            hr_ref = sorted(h for _, h in r)[len(r) // 2]
+            fmt = lambda e: _fmt_pace(1000.0 / (e * hr_ref) * 60.0, 1.0)
+            item.update({"change_pct": round((er / ep - 1) * 100, 1), "at_hr": round(hr_ref),
+                         "pace_prior": fmt(ep), "pace_recent": fmt(er)})
+        pace_at_hr[sf] = item
+    vo2 = [(day(a), a.get("vO2MaxValue")) for a in sorted(runs, key=day) if a.get("vO2MaxValue")]
+    out = {"weeks": weeks, "avg_km_4wk": avg4, "target_km": list(tgt) if tgt else None,
+           "last_long_run": long_days[-1] if long_days else None,
+           "days_since_long_run": (end - _dd.fromisoformat(long_days[-1])).days if long_days else None,
+           "pace_at_same_hr": pace_at_hr,
+           "vo2max": {"first": vo2[0], "latest": vo2[-1]} if vo2 else None}
+    h = []
+    if tgt and avg4 is not None:
+        gap = "ถึงเป้า" if avg4 >= tgt[0] else f"ต่ำกว่าเป้า {round(tgt[0] - avg4, 1)} กม."
+        h.append(f"ระยะวิ่งเฉลี่ย 4 สัปดาห์ {avg4} กม./สัปดาห์ (เป้า {tgt[0]}-{tgt[1]}) → {gap} · สัปดาห์นี้ถึงตอนนี้ {weeks[0]['km']} กม.")
+    elif avg4 is not None:
+        h.append(f"ระยะวิ่งเฉลี่ย 4 สัปดาห์ {avg4} กม./สัปดาห์ · สัปดาห์นี้ถึงตอนนี้ {weeks[0]['km']} กม.")
+    names = {"outdoor": "ถนน", "treadmill": "ลู่"}
+    for sf, it in pace_at_hr.items():
+        if "change_pct" in it:
+            word = "ดีขึ้น" if it["change_pct"] >= 1 else ("แย่ลง" if it["change_pct"] <= -1 else "ทรงตัว")
+            h.append(f"เพซที่ HR เท่ากัน ({names.get(sf, sf)} · HR {it['at_hr']}): {it['pace_prior']} → {it['pace_recent']} "
+                     f"({'+' if it['change_pct'] > 0 else ''}{it['change_pct']}% · {word}) เทียบ 4 สัปดาห์ก่อน")
+        else:
+            h.append(f"เพซที่ HR เท่ากัน ({names.get(sf, sf)}): ข้อมูลยังไม่พอเทียบ (ต้องมีวิ่ง ≥2 กม. อย่างน้อย 2 ครั้งในแต่ละช่วง 4 สัปดาห์)")
+    if long_days:
+        h.append(f"long run ล่าสุด {long_days[-1]} ({out['days_since_long_run']} วันก่อน)")
+    else:
+        h.append("ไม่มี long run (≥60 นาที หรือ ≥8 กม.) ใน 8 สัปดาห์")
+    if vo2 and vo2[0][1] != vo2[-1][1]:
+        h.append(f"VO2max {vo2[0][1]} → {vo2[-1][1]}")
+    out["headline"] = h
+    return out
+
 
 
 @mcp.tool()
@@ -3379,8 +3473,9 @@ def analyze_activity(activity_id: str = "") -> dict:
                     # earlier: take the latest one at least half as long as this one (else the latest)
                     _d0, _t0 = meta.get("distance") or 0, meta.get("duration") or 0
                     _real = [a for a in prev_sorted
-                             if ((_d0 and (a.get("distance") or 0) >= 0.5 * _d0)
-                                 or (not _d0 and (a.get("duration") or 0) >= 0.5 * _t0))]
+                             if str(a.get("startTimeLocal", ""))[:10] != start_local  # same-day = warm-up of THIS session (D291)
+                             and ((_d0 and (a.get("distance") or 0) >= 0.5 * _d0)
+                                  or (not _d0 and (a.get("duration") or 0) >= 0.5 * _t0))]
                     p = (_real or prev_sorted)[-1]
                     res["previous_same_type"] = {k: p.get(k) for k in _ACT_KEEP if p.get(k) is not None}
 
@@ -3426,6 +3521,13 @@ def analyze_activity(activity_id: str = "") -> dict:
                     "restingHeartRate": s.get("restingHeartRate")}
         except Exception as e:
             res["sleep_before_error"] = str(e)
+        try:
+            if start_local and ("run" in tkey):
+                back56 = (_d.fromisoformat(start_local) - _td(days=56)).isoformat()
+                res["progress"] = _run_progress(g.get_activities_by_date(back56, start_local, "running") or [],
+                                                start_local, get_config())
+        except Exception as e:
+            res["progress_error"] = str(e)
         res["_date"] = start_local
         res["_start"] = str(meta.get("startTimeLocal") or "")
         return res

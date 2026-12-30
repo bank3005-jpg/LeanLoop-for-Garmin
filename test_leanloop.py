@@ -1362,5 +1362,22 @@ _aio.run(main.closeday(None))
 ok("closeday: re-closes an OLD estimated row (5 days back) but not an old synced one", _old_est in _cd and _old_ok not in _cd and len(_cd) == 4)
 main._close_one, main._find_row, main._update_progress, main.client, main._log_training = _sv
 
+# --- D291: running progress block ---
+def _ra(d, km, mins, hr, tk="running", vo2=None):
+    a = {"startTimeLocal": d + " 19:00:00", "distance": km * 1000, "duration": mins * 60, "averageHR": hr,
+         "activityType": {"typeKey": tk}, "activityName": "Run"}
+    if vo2: a["vO2MaxValue"] = vo2
+    return a
+_acts = [_ra("2026-11-10", 5, 40, 150, vo2=42), _ra("2026-11-15", 5, 40, 150), _ra("2026-11-20", 5, 40, 150),
+         _ra("2026-12-10", 5, 37, 150), _ra("2026-12-20", 5, 37, 150), _ra("2026-12-26", 9, 70, 145, vo2=43),
+         _ra("2026-12-28", 5, 37, 150), _ra("2026-12-29", 3, 40, 110),  # 13:20/km = walk on a belt, not a run
+         _ra("2026-12-21", 5, 30, 155, "treadmill_running")]
+_p = main._run_progress(_acts, "2026-12-30", "ดึงวิ่งกลับ 20-25 กม./สัปดาห์ + long run")
+ok("progress: target parsed from Config", _p["target_km"] == [20, 25])
+ok("progress: outdoor pace at same HR improves 40->37 min/5k (+8%)", _p["pace_at_same_hr"]["outdoor"]["change_pct"] > 5 and "ดีขึ้น" in " ".join(_p["headline"]))
+ok("progress: treadmill kept separate (not enough data -> says so)", "change_pct" not in _p["pace_at_same_hr"]["treadmill"])
+ok("progress: walk-pace belt session not counted as running km", _p["weeks"][0]["km"] == 5.0 and _p["weeks"][1]["km"] == 14.0)
+ok("progress: long run found + VO2max drift", _p["last_long_run"] == "2026-12-26" and _p["vo2max"]["latest"][1] == 43)
+
 print("\n=== %d passed, %d failed ===" % (P[0], len(F)))
 if F: print("FAILURES:", F); raise SystemExit(1)
