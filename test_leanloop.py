@@ -1317,5 +1317,50 @@ _rc = main._close_one("2026-11-18")
 ok("close: already-synced day still gets its bed/wake filled", _rc["status"] == "already-synced" and _rc.get("sleep_window") == "04:40-10:34")
 main.client, main._notion_write, main._find_row, main._log_training = _svc, _svw, _svf, _svl
 
+# --- D262/D263: shoulder-press one-off drop in a MIXED session; partial-day close ---
+_R = lambda kg, reps, rir=None, sets=1: {"kg": kg, "sets": sets, "reps": reps, "rir": rir}
+_sp2 = [("2026-09-22", [_R(37.6, 10), _R(37.6, 10), _R(37.6, 8)]), ("2026-10-20", [_R(37.6, 12), _R(37.6, 9), _R(37.6, 7)]),
+        ("2026-11-03", [_R(37.6, 10), _R(37.6, 9), _R(37.6, 8)]), ("2026-11-17", [_R(37.6, 12), _R(37.6, 8), _R(37.6, 7)]),
+        ("2026-11-25", [_R(37.6, 7, 1), _R(33, 10, 1.5), _R(33, 9, 0)])]
+_s2 = main._lift_suggest("Machine Shoulder Press", "3×8-10", _sp2)["suggest"]
+ok("suggest: mixed session (a set still at 37.6) anchors on 37.6, not the 33 back-off", _s2["kg"] == 37.6 and "anchor_note" in _s2 and "dropped_from" not in _s2)
+_sp3 = _sp2[:4] + [("2026-11-25", [_R(33, 10), _R(33, 9), _R(33, 9)])]
+ok("suggest: established working load (4 sessions at 37.6) survives a one-off all-33 day", main._lift_suggest("Machine Shoulder Press", "3×8-10", _sp3)["suggest"]["kg"] == 37.6)
+ok("partial: data ends 12:35 on D -> partial", main._stats_partial("2026-11-23", {"totalKilocalories": 1971, "wellnessEndTimeLocal": "2026-11-23T12:35:00.0", "durationInMilliseconds": 45300000}))
+ok("partial: full day -> not partial", not main._stats_partial("2026-11-28", {"wellnessEndTimeLocal": "2026-11-29T00:00:00.0", "durationInMilliseconds": 86400000}))
+ok("partial: no fields -> not partial (old behaviour)", not main._stats_partial("2026-11-28", {"totalKilocalories": 2500}))
+_svc2, _svw2, _svf2, _svl2 = main.client, main._notion_write, main._find_row, main._log_training
+class _GP:
+    def get_activities_by_date(s, a, b): return []
+    def get_stats(s, d): return {"totalKilocalories": 1971, "wellnessEndTimeLocal": d + "T12:35:00.0", "durationInMilliseconds": 45300000}
+    def get_sleep_data(s, d): return {}
+    def get_training_readiness(s, d): return []
+_pw = []
+main.client = lambda: _GP()
+main._notion_write = lambda m, p, pl: (_pw.append(pl["properties"]), {"id": "x"})[1]
+main._find_row = lambda d: {"id": "pg", "properties": {"kcal": {"number": 2197}}}
+main._log_training = lambda d, a: {"created": 0, "failed": 0}
+_pr = main._close_one("2026-11-23")
+ok("close: half-day sync -> tag partial + baseline TDEE, never `synced` 1971", _pr.get("tag") == "partial" and _pw and _pw[0]["sync"]["select"]["name"] == "partial" and _pw[0]["tdee_est"]["number"] == 2000)
+main.client, main._notion_write, main._find_row, main._log_training = _svc2, _svw2, _svf2, _svl2
+
+import asyncio as _aio
+from datetime import date as _dd, timedelta as _tdd
+_sv = (main._close_one, main._find_row, main._update_progress, main.client, main._log_training)
+_cd = []
+main._close_one = lambda d: (_cd.append(d), {"date": d})[1]
+_tdy = main._today_local()
+_old_est = (_tdy - _tdd(days=5)).isoformat()
+_old_ok = (_tdy - _tdd(days=6)).isoformat()
+main._find_row = lambda d: {"properties": {"sync": {"select": {"name": "estimated" if d == _old_est else "synced"}}}}
+main._update_progress = lambda pid: {"progress": "x"}
+class _GT:
+    def get_activities_by_date(s, a, b): return []
+main.client = lambda: _GT()
+main._log_training = lambda d, a: {}
+_aio.run(main.closeday(None))
+ok("closeday: re-closes an OLD estimated row (5 days back) but not an old synced one", _old_est in _cd and _old_ok not in _cd and len(_cd) == 4)
+main._close_one, main._find_row, main._update_progress, main.client, main._log_training = _sv
+
 print("\n=== %d passed, %d failed ===" % (P[0], len(F)))
 if F: print("FAILURES:", F); raise SystemExit(1)

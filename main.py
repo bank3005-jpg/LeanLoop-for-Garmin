@@ -949,6 +949,21 @@ def _weight_sessions(d):
     return out
 
 
+def _stats_partial(d, stats):
+    """True when Garmin's daily summary for D clearly covers only part of the day (watch hasn't
+    uploaded the rest yet). Missing fields -> False (can't tell -> keep the old behaviour)."""
+    try:
+        dur = stats.get("durationInMilliseconds")
+        if dur is not None and float(dur) < 22 * 3600 * 1000:
+            return True
+        end = str(stats.get("wellnessEndTimeLocal") or "")
+        if len(end) >= 16:
+            return end[:10] <= d and end[11:16] < "22:00"  # data stops before 22:00 on D itself
+    except Exception:
+        return False
+    return False
+
+
 def _close_one(d):
     # Auto-log workouts to TrainingLog FIRST — independent of whether food was
     # logged that day (a training day with no food row must still get its rows).
@@ -980,7 +995,15 @@ def _close_one(d):
         stats = {}
     total = stats.get("totalKilocalories")
     new_props = {}
-    if total:
+    partial = bool(total) and _stats_partial(d, stats)
+    if partial:
+        # watch synced only part of the day (e.g. data up to 12:35) -> Garmin's total is a fraction of
+        # the real burn (D254: 1,971 vs 3,608). Never stamp it `synced`: use the baseline like a no-watch
+        # day, tag `partial`, and the re-close window retries it until the full day arrives.
+        base = os.environ.get("TDEE_BASELINE", "")
+        tdee = round(float(base) + row_burn) if base else round(total)
+        tag = "partial"
+    elif total:
         tdee = round(total)
         if acts_ok and not acts and row_burn:
             tdee = round(total + row_burn)
@@ -1132,8 +1155,19 @@ async def closeday(request):
         out.append({"date": td, "status": "today-training-only", "trained": _log_training(td, acts0)})
     except Exception as e:
         out.append({"date": today.isoformat(), "training_error": str(e)})
-    for i in range(1, 4):
-        d = (today - timedelta(days=i)).isoformat()
+    days = [(today - timedelta(days=i)).isoformat() for i in range(1, 4)]
+    # older rows the 3-day window missed (watch didn't sync for days): retry ONLY rows still tagged
+    # estimated / partial, up to 10 days back, so a late sync still lands the real TDEE (D262).
+    for i in range(4, 11):
+        od = (today - timedelta(days=i)).isoformat()
+        try:
+            orow = _find_row(od)
+        except Exception:
+            continue
+        tag = ((((orow or {}).get("properties") or {}).get("sync") or {}).get("select") or {}).get("name")
+        if tag in ("estimated", "partial"):
+            days.append(od)
+    for d in days:
         try:
             out.append(_close_one(d))
         except Exception as e:
@@ -2828,8 +2862,22 @@ def _lift_suggest(name, target, sessions, steps=None):
         else:
             break
     anchored = None
-    if (not inverse and same == 1 and len(sess) >= 2 and sess[-2][1] > kg + 0.01
-            and all(r >= lo for r in sess[-2][2])):
+    prev_kg = sess[-2][1] if len(sess) >= 2 else None
+    last_rows = next((rows for dd, rows in reversed(sessions) if dd == sess[-1][0]), [])
+    # the drop is a one-off (not a deliberate step down) when ANY of these hold (Bank D241/D262):
+    #  (i) he did the heavier load inside the rep range the time before;
+    #  (ii) the latest session itself still has a set at that heavier load (mixed session -> the
+    #       heavier load is the working weight, the lighter sets were a back-off);
+    #  (iii) the heavier load is his established working weight (main load in >=3 of the 4 sessions
+    #       before) and he reached the rep range on at least one set of it last time.
+    one_off = False
+    if not inverse and same == 1 and prev_kg is not None and prev_kg > kg + 0.01:
+        prior = sess[-5:-1]
+        held = sum(1 for p in prior if abs(p[1] - prev_kg) < 0.01)
+        one_off = (all(r >= lo for r in sess[-2][2])
+                   or any(r.get("kg") is not None and float(r["kg"]) >= prev_kg - 0.01 for r in last_rows)
+                   or (held >= 3 and max(sess[-2][2]) >= lo))
+    if one_off:
         # Bank's rule (D241): a one-off drop is not a regression — never prescribe from the worst
         # session. He did the heavier load inside the rep range the time before, so start from that.
         anchored = (d, kg)
@@ -2846,8 +2894,8 @@ def _lift_suggest(name, target, sessions, steps=None):
     far = [r for r in reps if r < lo - 2]  # clearly out of range, not just a rep or two shy
     sg = {"based_on": d}
     if anchored:
-        sg["anchor_note"] = (f"ครั้งล่าสุด ({anchored[0][5:]}) ลดเป็น {_fmt_kg(anchored[1])} kg ครั้งเดียว แต่ครั้งก่อนหน้านั้นทำ "
-                             f"{_fmt_kg(kg)} kg ได้ครบช่วงเรป → ยึด {_fmt_kg(kg)} เป็นจุดตั้งต้น (ดูเหตุผลที่ลดในชื่อท่า/โน้ตก่อน)")
+        sg["anchor_note"] = (f"ครั้งล่าสุด ({anchored[0][5:]}) ลดเป็น {_fmt_kg(anchored[1])} kg ครั้งเดียว แต่น้ำหนักทำงานจริงก่อนหน้านั้นคือ "
+                             f"{_fmt_kg(kg)} kg → ยึด {_fmt_kg(kg)} เป็นจุดตั้งต้น (ดูเหตุผลที่ลดในชื่อท่า/โน้ตก่อน)")
     if top and len(reps) >= need_sets:
         best = max(reps)
         exp = None
